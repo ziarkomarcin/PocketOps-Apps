@@ -1,2 +1,21 @@
-# PocketOps-Apps
-Applications for M5Stack Cardputer ADV with automated firmware builds and wireless deployment.
+# PocketOps Apps
+
+Firmware for the M5Stack Cardputer ADV. [Releases](../../releases) · [Builds](../../actions)
+
+## System Info
+
+Two screens show CPU speed, free heap, flash size, estimated battery level, uptime, microSD usage and build time. Press a key to switch screens. Insert the card before boot. No Wi-Fi credentials required.
+
+Download **sysinfo-v0.1.0.bin** from Releases. Use your launcher's app installer (SD or WebUI). This image contains only the application. Never flash it at address 0. Keep a backup of your current app and data. If the launcher asks to repartition, cancel and check the layout first.
+
+For launchers supporting the AMasetti APPS format, add `ziarkomarcin/PocketOps-Apps` as a public repository.
+
+## Development
+
+Use Python 3.12 and PlatformIO Core 6.1.18. Run `python scripts/build.py` from the repository root. Each apps/<id> directory needs app.json and a PlatformIO environment named adv. Bump the numeric x.y.z version before publishing changes.
+
+Pushes to main build changed apps. Manual runs rebuild all. Actions artifacts include catalog.json, firmware and SHA-256 checksums. Successful builds publish new tags as <id>-vX.Y.Z with matching .bin assets. Existing releases are preserved. Checksums detect corruption and are not signatures.
+
+## Hardware checks pending
+
+Test boot with and without microSD, keyboard navigation, measured battery estimate, return to Launcher and a second version install.

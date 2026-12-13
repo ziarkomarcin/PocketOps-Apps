@@ -1,0 +1,58 @@
+name: Cardputer firmware
+on:
+  push:
+    branches: [main]
+    paths: ['apps/**', 'scripts/**', '.github/workflows/build.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cardputer-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install platformio==6.1.18
+      - run: python scripts/build.py
+        env:
+          BEFORE: ${{ github.event.before }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: build
+    permissions:
+      contents: write
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: dist
+      - name: Publish new versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for file in dist/*.bin; do
+            tag=$(basename "$file" .bin)
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "::warning::Existing release $tag preserved. Bump app.json to publish changes."
+              continue
+            fi
+            gh release create "$tag" "$file" "$file.sha256" --target "$GITHUB_SHA" --title "$tag" --notes "Cardputer ADV · app partition image for Launcher. SHA-256 checksum attached."
+          done
