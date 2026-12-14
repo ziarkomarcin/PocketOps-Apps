@@ -4,9 +4,9 @@ Firmware for the M5Stack Cardputer ADV. [Releases](../../releases) · [Builds](.
 
 ## System Info
 
-Two screens show CPU speed, free heap, flash size, estimated battery level, uptime, microSD usage and mount diagnostics. Press a key to switch screens. Insert the card before boot. No Wi-Fi credentials required.
+Two screens show CPU speed, free heap, flash size, estimated battery level, uptime, microSD usage and mount diagnostics. Press Space to switch screens. Tap and release the top-left ESC key without Fn to unmount the card and request a return to M5 Launcher via a 300 ms timed deep sleep. ESC also cancels the file test. Enable "DeepSleep starts Launcher" and "Boot to Launcher" in Launcher settings for automatic menu entry if available. Otherwise press Enter at the Launcher splash. If wake bypasses Launcher, use the hardware reset to reach it. No boot settings or partitions are modified. Insert the card before boot. No Wi-Fi credentials required.
 
-Download **sysinfo-v0.1.3.bin** from Releases. Use your launcher's app installer (SD or WebUI). This image contains only the application. Never flash it at address 0. Keep a backup of your current app and data. If the launcher asks to repartition, cancel and check the layout first.
+Download **sysinfo-v0.1.4.bin** from Releases. Use your launcher's app installer (SD or WebUI). This image contains only the application. Never flash it at address 0. Keep a backup of your current app and data. If the launcher asks to repartition, cancel and check the layout first.
 
 For launchers supporting the AMasetti APPS format, add `ziarkomarcin/PocketOps-Apps` as a public repository.
 

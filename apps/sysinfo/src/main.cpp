@@ -7,6 +7,7 @@
 #include <mbedtls/sha256.h>
 #include <errno.h>
 #include <esp_timer.h>
+#include <esp_sleep.h>
 
 namespace {
 M5Canvas panel(&M5Cardputer.Display);
@@ -21,6 +22,39 @@ spi_host_device_t busId = SPI2_HOST;
 bool busReady = false;
 
 String firstAttempt, fileStatus;
+bool escapeDown() {
+    // The top-left ESC key sends a grave accent without Fn on the ADV.
+    auto& kb = M5Cardputer.Keyboard;
+    return kb.isKeyPressed('`') || kb.isKeyPressed('~') || kb.isKeyPressed(27);
+}
+
+void exitToLauncher() {
+    panel.fillSprite(0x0863);
+    panel.setTextColor(0x7FFB);
+    panel.setTextFont(2);
+    panel.drawCenterString("Returning to Launcher", 120, 40);
+    panel.setTextColor(0xFFFF);
+    panel.drawCenterString("ENTER at splash for menu", 120, 71);
+    panel.pushSprite(0, 0);
+    if (card) {
+        esp_vfs_fat_sdcard_unmount("/sdcard", card);
+        card = nullptr;
+    }
+    if (busReady) spi_bus_free(busId);
+    // Wait for release so the launcher does not consume ESC as a shortcut.
+    do {
+        delay(15);
+        M5Cardputer.update();
+    } while (escapeDown());
+    delay(650);
+    // Launcher can intercept deep-sleep wakes. Keep its boot policy intact.
+    if (esp_sleep_enable_timer_wakeup(300000ULL) == ESP_OK) {
+        M5Cardputer.Display.setBrightness(0);
+        esp_deep_sleep_start();
+    }
+    ESP.restart();
+}
+
 void verifyPreviousRelease() {
     // Reference image from the v0.1.2 release. Open read-only, never execute it.
     constexpr char expected[] = "5ae69349d728056b6cabeca5be276e664e548e0f9352b384cda50484eedc037a";
@@ -40,6 +74,13 @@ void verifyPreviousRelease() {
         if (!n) break;
         bytes += n;
         ok = mbedtls_sha256_update_ret(&ctx, block, n) == 0;
+        M5Cardputer.update();
+        if (escapeDown()) {
+            fclose(in);
+            mbedtls_sha256_free(&ctx);
+            exitToLauncher();
+            return;
+        }
         delay(1);
     }
     ok = ok && !ferror(in) && mbedtls_sha256_finish_ret(&ctx, hash) == 0;
@@ -149,7 +190,7 @@ void render() {
     }
     panel.setTextFont(1);
     panel.setTextColor(0x7FFB);
-    panel.drawString(details ? "R: RETRY  T: TEST  OTHER: SYSTEM" : "01 / 02    ANY KEY  >  STORAGE", 9, 122);
+    panel.drawString(details ? "ESC:EXIT R:RETRY T:TEST OTHER:SYS" : "ESC:EXIT    OTHER:STORAGE", 9, 122);
     panel.pushSprite(0, 0);
 }
 }
@@ -171,6 +212,7 @@ void setup() {
 
 void loop() {
     M5Cardputer.update();
+    if (escapeDown()) { exitToLauncher(); return; }
     bool pressed = M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed();
     if (pressed && details && M5Cardputer.Keyboard.isKeyPressed('r')) {
         firstAttempt = fileStatus = "-";
