@@ -48,9 +48,13 @@ void render() {
 void setup() {
     auto cfg = M5.config();
     M5Cardputer.begin(cfg, true);
-    M5Cardputer.Display.setRotation(1);
+    // Keep the board's native landscape orientation. Rotation 1 is portrait on ADV.
+    auto& screen = M5Cardputer.Display;
+    if (screen.width() < screen.height()) {
+        screen.setRotation(0);
+    }
     panel.setColorDepth(8);
-    panel.createSprite(240, 135);
+    panel.createSprite(screen.width(), screen.height());
     render();
     SPI.begin(40, 39, 14, 12);
     mounted = SD.begin(12, SPI, 4000000) && SD.cardType() != CARD_NONE;
