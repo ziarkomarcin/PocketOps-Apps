@@ -16,7 +16,7 @@ changed = None
 if re.fullmatch("[0-9a-f]{40}", before) and int(before, 16):
     diff = subprocess.run(["git", "diff", "--name-only", before, "HEAD"], capture_output=True, text=True)
     paths = diff.stdout.splitlines()
-    if diff.returncode == 0 and paths and all(p.startswith("apps/") for p in paths):
+    if diff.returncode == 0 and paths and all(p.startswith("apps/") and not p.startswith("apps/common/") for p in paths):
         changed = {p.split("/")[1] for p in paths}
 
 catalog = []

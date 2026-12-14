@@ -1,4 +1,5 @@
 #include <M5Cardputer.h>
+#include "../../common/controls.h"
 #include <driver/spi_common.h>
 #include <driver/sdspi_host.h>
 #include <esp_vfs_fat.h>
@@ -22,10 +23,8 @@ spi_host_device_t busId = SPI2_HOST;
 bool busReady = false;
 
 String firstAttempt, fileStatus;
-bool escapeDown() {
-    // The top-left ESC key sends a grave accent without Fn on the ADV.
-    auto& kb = M5Cardputer.Keyboard;
-    return kb.isKeyPressed('`') || kb.isKeyPressed('~') || kb.isKeyPressed(27);
+pocketops::Controls controls() {
+    return pocketops::readControls(M5Cardputer.Keyboard);
 }
 
 void exitToLauncher() {
@@ -45,7 +44,7 @@ void exitToLauncher() {
     do {
         delay(15);
         M5Cardputer.update();
-    } while (escapeDown());
+    } while (controls().reserved());
     delay(650);
     // Launcher can intercept deep-sleep wakes. Keep its boot policy intact.
     if (esp_sleep_enable_timer_wakeup(300000ULL) == ESP_OK) {
@@ -56,9 +55,14 @@ void exitToLauncher() {
 }
 
 void verifyPreviousRelease() {
-    // Reference image from the v0.1.2 release. Open read-only, never execute it.
-    constexpr char expected[] = "5ae69349d728056b6cabeca5be276e664e548e0f9352b384cda50484eedc037a";
+    const char* expected = "5ae69349d728056b6cabeca5be276e664e548e0f9352b384cda50484eedc037a";
+    size_t expectedSize = 594336;
     FILE* in = fopen("/sdcard/Projects/PocketOps/sysinfo-v0.1.2.bin", "rb");
+    if (!in && errno == ENOENT) {
+        expected = "94fd9c0054e71f3739bc01aa2a888f281c840ddd4f86b8af61f57b64cb24d650";
+        expectedSize = 610416;
+        in = fopen("/sdcard/Projects/PocketOps/sysinfo-v0.1.4.bin", "rb");
+    }
     if (!in) {
         fileStatus = errno == ENOENT ? "File missing" : "Open failed";
         return;
@@ -69,13 +73,13 @@ void verifyPreviousRelease() {
     mbedtls_sha256_init(&ctx);
     bool ok = mbedtls_sha256_starts_ret(&ctx, 0) == 0;
     size_t bytes = 0;
-    while (ok && bytes <= 594336) {
+    while (ok && bytes <= expectedSize) {
         size_t n = fread(block, 1, sizeof(block), in);
         if (!n) break;
         bytes += n;
         ok = mbedtls_sha256_update_ret(&ctx, block, n) == 0;
         M5Cardputer.update();
-        if (escapeDown()) {
+        if (controls().exitRequested()) {
             fclose(in);
             mbedtls_sha256_free(&ctx);
             exitToLauncher();
@@ -87,7 +91,7 @@ void verifyPreviousRelease() {
     fclose(in);
     mbedtls_sha256_free(&ctx);
     if (!ok) { fileStatus = "Read error"; return; }
-    if (bytes != 594336) { fileStatus = "Size mismatch"; return; }
+    if (bytes != expectedSize) { fileStatus = "Size mismatch"; return; }
     char hex[65];
     for (int i = 0; i < 32; ++i) snprintf(hex + i*2, 3, "%02x", hash[i]);
     fileStatus = strcmp(hex, expected) == 0 ? "SHA-256 OK" : "Hash mismatch";
@@ -186,11 +190,11 @@ void render() {
         line(46, "microSD", sdStatus);
         line(64, "Total", mounted ? String(uint32_t(totalMiB)) + " MiB" : String("-"));
         line(82, "Used", mounted ? String(uint32_t(usedKiB)) + " KiB" : String("-"));
-        line(100, "v0.1.2 file", fileStatus);
+        line(100, "SD file", fileStatus);
     }
     panel.setTextFont(1);
     panel.setTextColor(0x7FFB);
-    panel.drawString(details ? "ESC:EXIT R:RETRY T:TEST OTHER:SYS" : "ESC:EXIT    OTHER:STORAGE", 9, 122);
+    panel.drawString(details ? "FN+ESC:EXIT R:RETRY T:TEST SPC:SYS" : "FN+ESC:EXIT    SPC:STORAGE", 9, 122);
     panel.pushSprite(0, 0);
 }
 }
@@ -212,8 +216,11 @@ void setup() {
 
 void loop() {
     M5Cardputer.update();
-    if (escapeDown()) { exitToLauncher(); return; }
-    bool pressed = M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed();
+    if (controls().exitRequested()) { exitToLauncher(); return; }
+    // Ignore both halves of a chord, including releases in either order.
+    static bool armed = true;
+    bool pressed = armed && M5Cardputer.Keyboard.isPressed() && !controls().reserved();
+    armed = !M5Cardputer.Keyboard.isPressed();
     if (pressed && details && M5Cardputer.Keyboard.isKeyPressed('r')) {
         firstAttempt = fileStatus = "-";
         sdStatus = "Checking...";
