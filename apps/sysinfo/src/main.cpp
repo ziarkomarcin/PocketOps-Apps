@@ -4,12 +4,14 @@
 #include <esp_vfs_fat.h>
 #include <sdmmc_cmd.h>
 #include <ff.h>
+#include <mbedtls/sha256.h>
+#include <errno.h>
 #include <esp_timer.h>
 
 namespace {
 M5Canvas panel(&M5Cardputer.Display);
 bool mounted = false;
-uint64_t totalMiB = 0, usedMiB = 0;
+uint64_t totalMiB = 0, usedKiB = 0;
 bool details = false;
 uint32_t lastDraw = 0;
 
@@ -18,7 +20,41 @@ sdmmc_card_t* card = nullptr;
 spi_host_device_t busId = SPI2_HOST;
 bool busReady = false;
 
+String firstAttempt, fileStatus;
+void verifyPreviousRelease() {
+    // Reference image from the v0.1.2 release. Open read-only, never execute it.
+    constexpr char expected[] = "5ae69349d728056b6cabeca5be276e664e548e0f9352b384cda50484eedc037a";
+    FILE* in = fopen("/sdcard/Projects/PocketOps/sysinfo-v0.1.2.bin", "rb");
+    if (!in) {
+        fileStatus = errno == ENOENT ? "File missing" : "Open failed";
+        return;
+    }
+    static uint8_t block[4096];
+    uint8_t hash[32];
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    bool ok = mbedtls_sha256_starts_ret(&ctx, 0) == 0;
+    size_t bytes = 0;
+    while (ok && bytes <= 594336) {
+        size_t n = fread(block, 1, sizeof(block), in);
+        if (!n) break;
+        bytes += n;
+        ok = mbedtls_sha256_update_ret(&ctx, block, n) == 0;
+        delay(1);
+    }
+    ok = ok && !ferror(in) && mbedtls_sha256_finish_ret(&ctx, hash) == 0;
+    fclose(in);
+    mbedtls_sha256_free(&ctx);
+    if (!ok) { fileStatus = "Read error"; return; }
+    if (bytes != 594336) { fileStatus = "Size mismatch"; return; }
+    char hex[65];
+    for (int i = 0; i < 32; ++i) snprintf(hex + i*2, 3, "%02x", hash[i]);
+    fileStatus = strcmp(hex, expected) == 0 ? "SHA-256 OK" : "Hash mismatch";
+}
+
 void probeStorage() {
+    firstAttempt = "-";
+    fileStatus = "-";
     mounted = false;
     if (card) {
         esp_vfs_fat_sdcard_unmount("/sdcard", card);
@@ -60,6 +96,7 @@ void probeStorage() {
         esp_err_t err = esp_vfs_fat_sdspi_mount("/sdcard", &host, &dev, &opts, &found);
         if (err != ESP_OK) {
             sdStatus = "Mount 0x" + String(err, HEX);
+            if (khz == 10000) firstAttempt = sdStatus;
             continue;
         }
         card = found;
@@ -73,7 +110,9 @@ void probeStorage() {
         }
         const uint64_t clusterBytes = uint64_t(fs->csize) * card->csd.sector_size;
         totalMiB = (clusterBytes * (fs->n_fatent - 2)) >> 20;
-        usedMiB = (clusterBytes * (fs->n_fatent - 2 - freeClusters)) >> 20;
+        usedKiB = (clusterBytes * (fs->n_fatent - 2 - freeClusters)) >> 10;
+        if (khz == 10000) firstAttempt = "OK";
+        fileStatus = "Press T";
         mounted = true;
         sdStatus = "OK " + String(khz/1000) + " MHz";
         return;
@@ -102,15 +141,15 @@ void render() {
         line(82, "Battery (est.)", battery < 0 ? String("N/A") : String(battery) + "%");
         line(100, "Uptime", String(uint32_t(esp_timer_get_time()/1000000)) + " s");
     } else {
-        line(28, "Target", "Cardputer ADV");
+        line(28, "10 MHz", firstAttempt);
         line(46, "microSD", sdStatus);
         line(64, "Total", mounted ? String(uint32_t(totalMiB)) + " MiB" : String("-"));
-        line(82, "Used", mounted ? String(uint32_t(usedMiB)) + " MiB" : String("-"));
-        line(100, "Built", __DATE__ " " __TIME__);
+        line(82, "Used", mounted ? String(uint32_t(usedKiB)) + " KiB" : String("-"));
+        line(100, "v0.1.2 file", fileStatus);
     }
     panel.setTextFont(1);
     panel.setTextColor(0x7FFB);
-    panel.drawString(details ? "02 / 02   R: RETRY   OTHER: SYSTEM" : "01 / 02    ANY KEY  >  STORAGE", 9, 122);
+    panel.drawString(details ? "R: RETRY  T: TEST  OTHER: SYSTEM" : "01 / 02    ANY KEY  >  STORAGE", 9, 122);
     panel.pushSprite(0, 0);
 }
 }
@@ -134,10 +173,15 @@ void loop() {
     M5Cardputer.update();
     bool pressed = M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed();
     if (pressed && details && M5Cardputer.Keyboard.isKeyPressed('r')) {
+        firstAttempt = fileStatus = "-";
         sdStatus = "Checking...";
         mounted = false;
         render();
         probeStorage();
+    } else if (pressed && details && mounted && M5Cardputer.Keyboard.isKeyPressed('t')) {
+        fileStatus = "Reading...";
+        render();
+        verifyPreviousRelease();
     } else if (pressed) {
         details = !details;
     }
