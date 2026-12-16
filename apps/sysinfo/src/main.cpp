@@ -5,16 +5,41 @@
 #include <esp_vfs_fat.h>
 #include <sdmmc_cmd.h>
 #include <ff.h>
-#include <mbedtls/sha256.h>
-#include <errno.h>
+#include <esp_partition.h>
+#include <esp_ota_ops.h>
+#include "capacity.h"
 #include <esp_timer.h>
 #include <esp_sleep.h>
 
 namespace {
 M5Canvas panel(&M5Cardputer.Display);
 bool mounted = false;
-uint64_t totalMiB = 0, usedKiB = 0;
-bool details = false;
+uint64_t totalBytes = 0, freeBytes = 0;
+enum Page { SYSTEM_PAGE, MEMORY_PAGE, STORAGE_PAGE };
+Page page = SYSTEM_PAGE;
+sysinfo::FlashSpace flash{};
+uint32_t slotBytes = 0;
+void measureFlash() {
+    sysinfo::Region list[96];
+    size_t n = 0;
+    auto it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, nullptr);
+    while (it) {
+        if (n >= 96) { esp_partition_iterator_release(it); return; }
+        auto part = esp_partition_get(it);
+        list[n++] = {part->address, part->size};
+        it = esp_partition_next(it);
+    }
+    flash = sysinfo::measure(list, n, ESP.getFlashChipSize());
+    auto running = esp_ota_get_running_partition();
+    if (running) slotBytes = running->size;
+}
+
+String sizeText(uint64_t bytes) {
+    if (bytes < 1024) return String(uint32_t(bytes)) + " B";
+    if (bytes < 1048576) return String(uint32_t(bytes/1024)) + " KiB";
+    if (bytes < 1073741824ULL) return String(double(bytes)/1048576.0, 2) + " MiB";
+    return String(double(bytes)/1073741824.0, 3) + " GiB";
+}
 uint32_t lastDraw = 0;
 
 String sdStatus = "Not checked";
@@ -22,7 +47,7 @@ sdmmc_card_t* card = nullptr;
 spi_host_device_t busId = SPI2_HOST;
 bool busReady = false;
 
-String firstAttempt, fileStatus;
+
 pocketops::Controls controls() {
     return pocketops::readControls(M5Cardputer.Keyboard);
 }
@@ -54,52 +79,7 @@ void exitToLauncher() {
     ESP.restart();
 }
 
-void verifyPreviousRelease() {
-    const char* expected = "5ae69349d728056b6cabeca5be276e664e548e0f9352b384cda50484eedc037a";
-    size_t expectedSize = 594336;
-    FILE* in = fopen("/sdcard/Projects/PocketOps/sysinfo-v0.1.2.bin", "rb");
-    if (!in && errno == ENOENT) {
-        expected = "94fd9c0054e71f3739bc01aa2a888f281c840ddd4f86b8af61f57b64cb24d650";
-        expectedSize = 610416;
-        in = fopen("/sdcard/Projects/PocketOps/sysinfo-v0.1.4.bin", "rb");
-    }
-    if (!in) {
-        fileStatus = errno == ENOENT ? "File missing" : "Open failed";
-        return;
-    }
-    static uint8_t block[4096];
-    uint8_t hash[32];
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    bool ok = mbedtls_sha256_starts_ret(&ctx, 0) == 0;
-    size_t bytes = 0;
-    while (ok && bytes <= expectedSize) {
-        size_t n = fread(block, 1, sizeof(block), in);
-        if (!n) break;
-        bytes += n;
-        ok = mbedtls_sha256_update_ret(&ctx, block, n) == 0;
-        M5Cardputer.update();
-        if (controls().exitRequested()) {
-            fclose(in);
-            mbedtls_sha256_free(&ctx);
-            exitToLauncher();
-            return;
-        }
-        delay(1);
-    }
-    ok = ok && !ferror(in) && mbedtls_sha256_finish_ret(&ctx, hash) == 0;
-    fclose(in);
-    mbedtls_sha256_free(&ctx);
-    if (!ok) { fileStatus = "Read error"; return; }
-    if (bytes != expectedSize) { fileStatus = "Size mismatch"; return; }
-    char hex[65];
-    for (int i = 0; i < 32; ++i) snprintf(hex + i*2, 3, "%02x", hash[i]);
-    fileStatus = strcmp(hex, expected) == 0 ? "SHA-256 OK" : "Hash mismatch";
-}
-
 void probeStorage() {
-    firstAttempt = "-";
-    fileStatus = "-";
     mounted = false;
     if (card) {
         esp_vfs_fat_sdcard_unmount("/sdcard", card);
@@ -141,7 +121,6 @@ void probeStorage() {
         esp_err_t err = esp_vfs_fat_sdspi_mount("/sdcard", &host, &dev, &opts, &found);
         if (err != ESP_OK) {
             sdStatus = "Mount 0x" + String(err, HEX);
-            if (khz == 10000) firstAttempt = sdStatus;
             continue;
         }
         card = found;
@@ -154,12 +133,14 @@ void probeStorage() {
             return;
         }
         const uint64_t clusterBytes = uint64_t(fs->csize) * card->csd.sector_size;
-        totalMiB = (clusterBytes * (fs->n_fatent - 2)) >> 20;
-        usedKiB = (clusterBytes * (fs->n_fatent - 2 - freeClusters)) >> 10;
-        if (khz == 10000) firstAttempt = "OK";
-        fileStatus = "Press T";
+        if (fs->n_fatent < 2 || freeClusters > fs->n_fatent-2 || !clusterBytes) {
+            sdStatus = "Invalid FAT";
+            return;
+        }
+        totalBytes = clusterBytes * (fs->n_fatent - 2);
+        freeBytes = clusterBytes * freeClusters;
         mounted = true;
-        sdStatus = "OK " + String(khz/1000) + " MHz";
+        sdStatus = "Ready";
         return;
     }
 }
@@ -176,25 +157,37 @@ void render() {
     panel.fillRect(0, 0, 240, 24, 0x126B);
     panel.setTextFont(2);
     panel.setTextColor(0x7FFB);
-    panel.drawString("PocketOps  /  System Info", 8, 4);
+    panel.drawString("SysInfo", 8, 4);
     panel.drawRightString("v" APP_VERSION, 231, 4);
-    if (!details) {
-        line(28, "CPU", String(ESP.getChipModel()) + "  " + ESP.getCpuFreqMHz() + " MHz");
-        line(46, "Free heap", String(ESP.getFreeHeap()/1024) + " KiB");
-        line(64, "Flash", String(ESP.getFlashChipSize()/1048576) + " MiB");
+    panel.setTextColor(0xFFFF);
+    panel.drawCenterString(page == SYSTEM_PAGE ? "System" : page == MEMORY_PAGE ? "Memory" : "Storage", 120, 4);
+    if (page == SYSTEM_PAGE) {
+        line(28, "CPU (MHz)", String(ESP.getChipModel()) + " (" + ESP.getCpuFreqMHz() + "MHz)");
+        line(46, "Flash", sizeText(ESP.getFlashChipSize()));
+        line(64, "Free Flash", flash.valid ? sizeText(flash.unallocated) : String("N/A"));
         int battery = M5Cardputer.Power.getBatteryLevel();
         line(82, "Battery (est.)", battery < 0 ? String("N/A") : String(battery) + "%");
         line(100, "Uptime", String(uint32_t(esp_timer_get_time()/1000000)) + " s");
+    } else if (page == MEMORY_PAGE) {
+        line(28, "RAM heap", sizeText(ESP.getHeapSize()));
+        line(46, "Free RAM", sizeText(ESP.getFreeHeap()));
+        line(64, "Largest RAM block", sizeText(ESP.getMaxAllocHeap()));
+        line(82, "App partition", slotBytes ? sizeText(slotBytes) : String("N/A"));
+        line(100, "Largest flash gap", flash.valid ? sizeText(flash.largestGap) : String("N/A"));
     } else {
-        line(28, "10 MHz", firstAttempt);
-        line(46, "microSD", sdStatus);
-        line(64, "Total", mounted ? String(uint32_t(totalMiB)) + " MiB" : String("-"));
-        line(82, "Used", mounted ? String(uint32_t(usedKiB)) + " KiB" : String("-"));
-        line(100, "SD file", fileStatus);
+        line(28, "microSD", sdStatus);
+        line(46, "Total", mounted ? sizeText(totalBytes) : String("-"));
+        line(64, "Used", mounted ? sizeText(totalBytes-freeBytes) : String("-"));
+        line(82, "Free", mounted ? sizeText(freeBytes) : String("-"));
+        panel.fillRoundRect(9, 106, 222, 6, 3, 0x2946);
+        if (mounted && totalBytes > freeBytes) {
+            const int pixels = int(222*(totalBytes-freeBytes)/totalBytes);
+            panel.fillRect(9, 106, pixels ? pixels : 1, 6, 0x7FFB);
+        }
     }
     panel.setTextFont(1);
     panel.setTextColor(0x7FFB);
-    panel.drawString(details ? "FN+ESC:EXIT R:RETRY T:TEST SPC:SYS" : "FN+ESC:EXIT    SPC:STORAGE", 9, 122);
+    panel.drawString(page == STORAGE_PAGE ? "SPC:NEXT  R:REFRESH  FN+ESC:EXIT" : "SPC:NEXT  ESC:HOME  FN+ESC:EXIT", 9, 122);
     panel.pushSprite(0, 0);
 }
 }
@@ -209,6 +202,7 @@ void setup() {
     }
     panel.setColorDepth(8);
     panel.createSprite(screen.width(), screen.height());
+    measureFlash();
     render();
     delay(250);
     probeStorage();
@@ -217,22 +211,20 @@ void setup() {
 void loop() {
     M5Cardputer.update();
     if (controls().exitRequested()) { exitToLauncher(); return; }
-    // Ignore both halves of a chord, including releases in either order.
     static bool armed = true;
-    bool pressed = armed && M5Cardputer.Keyboard.isPressed() && !controls().reserved();
-    armed = !M5Cardputer.Keyboard.isPressed();
-    if (pressed && details && M5Cardputer.Keyboard.isKeyPressed('r')) {
-        firstAttempt = fileStatus = "-";
+    auto& kb = M5Cardputer.Keyboard;
+    const auto keys = controls();
+    const bool pressed = armed && kb.isPressed() && !keys.fn;
+    armed = !kb.isPressed();
+    if (pressed && keys.esc) {
+        page = SYSTEM_PAGE;
+    } else if (pressed && page == STORAGE_PAGE && kb.isKeyPressed('r')) {
         sdStatus = "Checking...";
         mounted = false;
         render();
         probeStorage();
-    } else if (pressed && details && mounted && M5Cardputer.Keyboard.isKeyPressed('t')) {
-        fileStatus = "Reading...";
-        render();
-        verifyPreviousRelease();
-    } else if (pressed) {
-        details = !details;
+    } else if (pressed && kb.isKeyPressed(' ')) {
+        page = Page((int(page)+1)%3);
     }
     if (pressed || millis() - lastDraw >= 1000) {
         lastDraw = millis();
